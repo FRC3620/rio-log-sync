@@ -1,0 +1,173 @@
+# RoboRIO Log Sync
+
+Downloads log files from a RoboRIO (`/home/lvuser/logs`) to a Windows driver station laptop over SSH/SCP. Verifies every file transferred successfully before optionally deleting the originals from the robot.
+
+## Files
+
+| File | Purpose |
+|------|---------|
+| `RunSync.bat` | Double-click launcher — handles first-run setup and calls the PowerShell script |
+| `Sync-RoboRIOLogs.ps1` | Core sync logic: connect, transfer, verify, and optionally delete |
+| `RoboRIO-LogSync-Task.xml` | Windows Task Scheduler definition for automatic periodic sync |
+
+---
+
+## Requirements
+
+- **Windows 10 (1809) or later** — OpenSSH is built in
+- **SSH access to the RoboRIO** as `lvuser` — either via SSH key (recommended) or password
+- Both files must be in the **same folder**
+
+---
+
+## Quick Start
+
+1. Copy `RunSync.bat` and `Sync-RoboRIOLogs.ps1` to the same folder on the driver station (e.g. `C:\RobotTools\`)
+2. Double-click `RunSync.bat`
+3. On first run you will be prompted for your team number and a local folder to save logs into — these are saved back into `RunSync.bat` so you won't be asked again
+
+### First-run prompts
+
+```
+ RoboRIO Log Sync -- First-Run Setup
+
+ Team number is not configured.
+ Enter your FRC team number: 1234
+
+ RoboRIO Log Sync -- Storage Location
+
+ No local log directory is configured for this laptop.
+ Where should robot log files be saved?
+
+   Examples:
+     D:\RobotLogs
+     C:\Users\drive\Documents\RobotLogs
+
+ Enter full path for log storage: D:\RobotLogs
+ Save this path to RunSync.bat for next time? [Y/N]: Y
+```
+
+Each laptop keeps its own saved path — just distribute the same unmodified files and each machine self-configures on first run.
+
+---
+
+## What the Sync Does
+
+Each run follows these steps:
+
+1. **Prepare** — Creates a timestamped subfolder under your log directory (e.g. `D:\RobotLogs\2026-03-21_14-30-00\`)
+2. **Connectivity check** — Pings the RoboRIO; proceeds even if ping fails
+3. **List remote files** — SSH into the RoboRIO and enumerate `/home/lvuser/logs`
+4. **Transfer** — SCP copies all files into the timestamped folder
+5. **Verify** — Confirms every file listed in step 3 is present locally; aborts if anything is missing
+6. **Optional delete** — Only if all files verified: prompts to delete originals from the RoboRIO (or deletes automatically if `DELETE_AFTER=1`)
+
+A sync log (`sync_log_<timestamp>.txt`) is written alongside the downloaded files on every run.
+
+> **The delete step will never run if any file failed to copy.** Files on the RoboRIO are safe until the transfer is fully confirmed.
+
+---
+
+## Configuration
+
+Open `RunSync.bat` in a text editor to adjust these settings at the top of the file:
+
+```bat
+set TEAM_NUMBER=XXXX        ← Your FRC team number (e.g. 1234)
+set LOCAL_LOG_DIR=CHANGE_ME ← Full path to save logs on this laptop
+set SSH_KEY=                ← Optional: path to SSH private key
+set DELETE_AFTER=0          ← Set to 1 to auto-delete without prompting
+```
+
+`TEAM_NUMBER` and `LOCAL_LOG_DIR` can also be left at their defaults — you will be prompted on first run and given the option to save your answers.
+
+---
+
+## SSH Authentication
+
+### Option A — SSH Key (recommended for automated use)
+
+1. Generate a key pair on the driver station:
+   ```
+   ssh-keygen -t ed25519 -f C:\RobotTools\roborio_key
+   ```
+2. Copy the public key to the RoboRIO:
+   ```
+   type C:\RobotTools\roborio_key.pub | ssh lvuser@roborio-XXXX-frc.local "mkdir -p ~/.ssh && cat >> ~/.ssh/authorized_keys"
+   ```
+3. Set `SSH_KEY=C:\RobotTools\roborio_key` in `RunSync.bat`
+
+### Option B — Password
+
+Remove `-o BatchMode=yes` from the `Get-SshOpts` function in `Sync-RoboRIOLogs.ps1`. You will be prompted for the password on each run. The default `lvuser` password on a RoboRIO is blank (just press Enter).
+
+---
+
+## Automatic Sync with Task Scheduler
+
+To run the sync automatically on a schedule:
+
+1. Edit `RoboRIO-LogSync-Task.xml`:
+   - Set `<UserId>` to your Windows username (e.g. `DRIVERSTATION\driver`)
+   - Update the `<Command>` path to where `RunSync.bat` lives
+2. Import the task (run as Administrator):
+   ```
+   schtasks /Create /XML "RoboRIO-LogSync-Task.xml" /TN "RoboRIO Log Sync"
+   ```
+
+The default schedule runs every 30 minutes. Edit the `<Interval>` value in the XML to change this (e.g. `PT15M` for 15 minutes, `PT1H` for hourly). Set `DELETE_AFTER=1` in `RunSync.bat` if you want automated runs to clean up after themselves without prompting.
+
+---
+
+## Advanced: Direct PowerShell Usage
+
+`Sync-RoboRIOLogs.ps1` can be called directly with parameters for scripting or CI use:
+
+```powershell
+# Basic run — will prompt for delete confirmation
+.\Sync-RoboRIOLogs.ps1 -RoboRIOHost "10.12.34.2" -LocalDir "D:\RobotLogs"
+
+# Fully automated: copy and delete without any prompts
+.\Sync-RoboRIOLogs.ps1 -DeleteAfterCopy -NoPrompt
+
+# Use a static IP instead of mDNS hostname
+.\Sync-RoboRIOLogs.ps1 -RoboRIOHost "10.12.34.2"
+
+# Preview what would happen without transferring anything
+.\Sync-RoboRIOLogs.ps1 -DryRun
+```
+
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `-RoboRIOHost` | `roborio-XXXX-frc.local` | Hostname or IP of the RoboRIO |
+| `-RemoteUser` | `lvuser` | SSH username on the RoboRIO |
+| `-RemoteLogDir` | `/home/lvuser/logs` | Source directory on the RoboRIO |
+| `-LocalDir` | `C:\RobotLogs` | Root destination folder on the laptop |
+| `-SshKeyPath` | *(none)* | Path to SSH private key file |
+| `-DeleteAfterCopy` | `false` | Delete remote files after verified copy |
+| `-NoPrompt` | `false` | Skip all interactive prompts (use with `-DeleteAfterCopy`) |
+| `-DryRun` | `false` | Show what would happen without doing anything |
+
+---
+
+## Troubleshooting
+
+**`ssh.exe not found`**
+OpenSSH is missing. Enable it in *Settings → Apps → Optional Features → OpenSSH Client*, or install it via PowerShell:
+```powershell
+Add-WindowsCapability -Online -Name OpenSSH.Client~~~~0.0.1.0
+```
+
+**`Cannot connect to RoboRIO`**
+- Confirm the robot is powered on and connected to the same network or USB tether
+- Try `ping roborio-XXXX-frc.local` in a command prompt (replace XXXX with your team number)
+- If mDNS isn't resolving, use the static IP directly: `10.TE.AM.2` (e.g. `10.12.34.2` for team 1234)
+
+**`PowerShell execution policy` error when running the .ps1 directly**
+The `.bat` launcher already bypasses this. If running the `.ps1` directly:
+```powershell
+Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned
+```
+
+**`BatchMode=yes` causes immediate auth failure**
+SSH key auth isn't set up. Either configure a key (see above) or remove `-o BatchMode=yes` from `Get-SshOpts` in the `.ps1` to allow password prompts.
